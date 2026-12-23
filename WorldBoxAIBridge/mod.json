@@ -1,0 +1,12 @@
+{
+  "name": "WorldBox AI Gods Bridge",
+  "author": "gwadalup",
+  "version": "1.0.2",
+  "description": "Shared-world dual AI agents with rich telemetry, persistent memories and allow-listed main-thread game actions.",
+  "GUID": "GWADALUP_WORLDBOX_AI_GODS_BRIDGE",
+  "RepoUrl": "",
+  "iconPath": "",
+  "Dependencies": [],
+  "OptionalDependencies": [],
+  "IncompatibleWith": []
+}

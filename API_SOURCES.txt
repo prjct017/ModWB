@@ -1,0 +1,23 @@
+ИСТОЧНИКИ API-ДЕТАЛЕЙ ДЛЯ WORLDBox 0.51.2
+========================================
+
+Использованные сторонние исследовательские заметки и runtime reference:
+
+1. https://github.com/fullya99/worldbox-mcp/blob/main/docs/game-api-notes.md
+   В описании указана проверка на WorldBox 0.51.2 build 719 и структура MapBox:
+   units, kingdoms, cities, tiles_map; также перечислены точки входа для
+   spawnNewUnit, setTileType, Config.setWorldSpeed и GodPower click delegates.
+
+2. https://lous12.github.io/worldbox-modding-docs/api/runtime-kingdom/
+   Сводка проверенных read-методов Kingdom, включая countUnits и getPopulationTotal.
+
+3. https://lous12.github.io/worldbox-modding-docs/api/runtime-city/
+   Сводка проверенных read-методов City, включая countBuildings, countWarriors,
+   countZones и getCachedLoyalty.
+
+4. https://lous12.github.io/worldbox-modding-docs/quick/diplomacy/
+   Отмечает, что общего подтверждённого безопасного diplomacy mutation API нет.
+
+Это не официальная документация разработчиков WorldBox. Данные в источниках
+относятся к указанной версии и конкретным проверенным конфигурациям. Локальный
+Player.log и фактическое поведение твоей установки остаются окончательной проверкой.

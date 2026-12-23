@@ -1,0 +1,20 @@
+WorldBox AI Gods v1.0.2 — context-window hotfix
+- Сокращена история в промптах: больше не отправляются полные снимки мира и длинные каталоги из прошлых раундов.
+- В запрос попадают только последние 4 краткие записи памяти и 4 краткие записи общей истории; записи с ошибками не повторяются в контексте.
+- num_predict по умолчанию уменьшен до 400; num_ctx остаётся 4096.
+- Исправлен run_tests.bat: unittest discovery запускается из корня проекта; добавлен tests/__init__.py.
+- Python tests: 9/9 passed. C# runtime/compile still requires verification in the user installation.
+
+WorldBox AI Gods v1.0.1 — reliability hotfix
+
+- Ollama request omits the optional `think` field unless explicitly configured for an agent.
+- If Ollama rejects JSON mode with HTTP 400, the bridge retries once without `format: json`.
+- HTTP error response bodies from Ollama are now preserved and shown in the round/status diagnostics.
+- A failed model turn is no longer fed back to the other god as if it were a valid strategic message.
+- Round state is marked `partial_error` or `error` correctly; `last_error` keeps model failures visible until a successful round.
+- Action delivery now uses an in-flight acknowledgement lease. A command remains visible until the mod posts its result.
+- C# mod deduplicates redelivered action IDs and keeps result acknowledgements until the bridge confirms receipt.
+- Added `diagnose_ollama.bat` to check the local Ollama version, installed model names, and a minimal chat request for each model.
+- Added tests for Ollama HTTP 400 fallback/error-body handling and action acknowledgement leases.
+
+Validation: Python syntax check and 8 automated tests passed. C# source was not compiled against the user's local WorldBox/NeoModLoader DLLs in this environment; confirm mod reload in-game.
