@@ -1,8 +1,10 @@
-# WorldBox AI Gods Bridge v1.0.2
+# WorldBox AI Gods Bridge v1.1.0
 # Localhost-only controller for two Ollama agents sharing one WorldBox world.
 # Actions are strictly allow-listed and are executed by the C# mod on Unity's main thread.
 
 import json
+import sys
+import random
 import re
 import threading
 import time
@@ -15,6 +17,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+import arsenal
 CONFIG = json.loads((ROOT / "bridge_config.json").read_text(encoding="utf-8"))
 LOG_DIR = ROOT / "logs"
 LOG_DIR.mkdir(exist_ok=True)
@@ -36,7 +40,7 @@ inflight_actions = {}
 recent_action_results = deque(maxlen=50)
 
 SPEED_IDS = {"slow_mo", "x1", "x2", "x3", "x5", "x10", "x15", "x20"}
-ALLOWED_ACTIONS = {"spawn_actor", "paint_tile", "set_speed", "invoke_power"}
+ALLOWED_ACTIONS = {"give_resource", "give_trait", "spawn_actor", "paint_tile", "set_speed", "invoke_power"}
 
 
 def utc_now():
@@ -95,6 +99,13 @@ def lease_next_action():
         if inflight_actions:
             action_id, record = next(iter(inflight_actions.items()))
             if now - record.get("last_sent", 0) < ack_timeout:
+                return None
+            if int(record.get("attempts", 1)) >= 5:
+                inflight_actions.pop(action_id)
+                action = record["action"]
+                recent_action_results.append({"id": action_id, "ok": False, "god": action.get("god", ""),
+                                              "type": action.get("type", ""), "message": "мод не подтвердил команду после 5 попыток",
+                                              "finishedAt": utc_now()})
                 return None
             record["last_sent"] = now
             record["attempts"] = int(record.get("attempts", 1)) + 1
@@ -271,11 +282,16 @@ def _send_ollama_request(payload):
     return result
 
 
+def is_failed_turn(item):
+    """A real failure, or a model copying the old failure text from its history."""
+    return bool(item.get("model_error")) or "временно не смог получить ответ" in str(item.get("comment", ""))
+
+
 def compact_prompt_memory(own_memory, recent_history):
     """Keep prompts bounded: never resend full historical world catalogues."""
     compact_memory = []
     for item in own_memory[-4:]:
-        if not isinstance(item, dict) or item.get("model_error"):
+        if not isinstance(item, dict) or is_failed_turn(item):
             continue
         compact_memory.append({
             "round": item.get("round"),
@@ -291,7 +307,7 @@ def compact_prompt_memory(own_memory, recent_history):
             snapshot = {}
         def brief(agent_key):
             value = item.get(agent_key, {})
-            if not isinstance(value, dict):
+            if not isinstance(value, dict) or is_failed_turn(value):
                 return {}
             return {
                 "comment": str(value.get("comment", ""))[:180],
@@ -317,6 +333,15 @@ def compact_prompt_memory(own_memory, recent_history):
     return compact_memory, compact_history
 
 
+PREFERRED_ACTORS = ("human", "elf", "orc", "dwarf", "sheep", "cow", "chicken", "rabbit", "wolf", "bear", "dragon", "UFO", "zombie", "skeleton")
+
+
+def catalog_for_prompt(ids, preferred=(), limit=40):
+    """Put well-known ids first, so the model is not limited to the head of the catalogue."""
+    first = [item for item in preferred if item in ids]
+    return (first + [item for item in ids if item not in first])[:limit]
+
+
 def ollama_chat(agent, opponent_text, world_snapshot, own_memory, recent_history):
     actor_ids = world_snapshot.get("actorIds", [])
     tile_ids = world_snapshot.get("tileIds", [])
@@ -325,23 +350,26 @@ def ollama_chat(agent, opponent_text, world_snapshot, own_memory, recent_history
     height = max(1, safe_int(world_snapshot.get("mapHeight"), 1))
     actions_enabled = bool(CONFIG.get("actions_enabled", True))
     action_rules = (
-        "РАЗРЕШЁННЫЕ ИГРОВЫЕ КОМАНДЫ (выбирай не более одной за ход):\n"
-        "1) spawn_actor: поля type='spawn_actor', actor_id, x, y.\n"
-        "2) paint_tile: поля type='paint_tile', tile_id, x, y.\n"
-        "3) set_speed: поле type='set_speed', speed_id из slow_mo,x1,x2,x3,x5,x10,x15,x20.\n"
-        f"Карта: x 0..{width - 1}, y 0..{height - 1}.\n"
-        f"Доступные actor_id (выбирай только из списка): {json.dumps(actor_ids[:25], ensure_ascii=False)}\n"
-        f"Доступные tile_id (выбирай только из списка): {json.dumps(tile_ids[:25], ensure_ascii=False)}\n"
-        f"Доступные power_id (выбирай только из списка): {json.dumps(power_ids[:25], ensure_ascii=False)}\n"
-        "4) invoke_power: поля type='invoke_power', power_id, x, y.\n"
-        "Не предлагай команды иных типов. Для команд с координатами обязательно укажи x и y.\n"
-        if actions_enabled else "ИГРОВЫЕ КОМАНДЫ ОТКЛЮЧЕНЫ В КОНФИГУРАЦИИ: только анализируй и планируй.\n"
+        arsenal.menu(world_snapshot) if actions_enabled
+        else "ИГРОВЫЕ КОМАНДЫ ОТКЛЮЧЕНЫ: только анализируй и планируй.\n"
     )
     compact_memory, compact_history = compact_prompt_memory(own_memory, recent_history)
+    god_id = agent.get("id", "")
+    with LOCK:
+        own_results = [
+            {"type": r.get("type"), "ok": r.get("ok"), "message": str(r.get("message", ""))[:160]}
+            for r in recent_action_results if r.get("god") == god_id
+        ][-3:]
     prompt = f"""
 Ты — {agent['name']}, один из двух независимых ИИ-богов в эксперименте WorldBox AI Gods.
 
-МИР ОБЩИЙ: Аурон и Нокс действуют на одной планете; у них нет отдельных территорий.
+ЭТО ВОЙНА: Квен и Гемма враги на одной планете. Не сотрудничай, не соглашайся с соперником и не повторяй его цели. Отвечай на его ход контрударом, в comment обращайся к нему как к врагу.
+Обычно делай 3 действия: усиль свой народ и ударь по точке врага (invoke_power или paint_tile).
+Запад (малые x) принадлежит людям Квена, восток (большие x) оркам Геммы.
+Пока королевств меньше двух, действует перемирие: атаки не выполняются, только расселяй свой народ.
+СОСТОЯНИЕ НАРОДОВ: {json.dumps(world_snapshot.get("peoples", {}), ensure_ascii=False)} (твой: {FACTIONS.get(agent.get("id"), "?")}).
+Сначала реши, чего не хватает твоему народу (люди, еда, руда, сила) и чем ударить по врагу, потом выбери действия.
+Последние точки врага: {enemy_points(agent.get("id", ""))}
 ТВОЯ ЛИЧНОСТЬ:
 {agent['personality']}
 
@@ -350,17 +378,17 @@ def ollama_chat(agent, opponent_text, world_snapshot, own_memory, recent_history
 ЛИЧНАЯ ПАМЯТЬ (только твои предыдущие ходы):
 {json.dumps(compact_memory, ensure_ascii=False)}
 
-ОБЩАЯ ИСТОРИЯ:
-{json.dumps(compact_history, ensure_ascii=False)}
+РЕЗУЛЬТАТЫ ТВОИХ ПОСЛЕДНИХ КОМАНД В ИГРЕ (ok=false означает, что команда не сработала, не повторяй её без изменений):
+{json.dumps(own_results, ensure_ascii=False)}
 
-ПОСЛЕДНЕЕ СООБЩЕНИЕ СОПЕРНИКА:
-{opponent_text or 'Соперник ещё не сделал ход.'}
+ЧТО СОПЕРНИК УЖЕ СДЕЛАЛ В ИГРЕ (ответь на это: ударь по нему или усилься):
+{opponent_text or 'Соперник пока ничего не сделал.'}
 
 {action_rules}
 
 Сделай стратегический ход: оцени мир, сформулируй цель и предложи конкретную команду только при наличии достаточных данных. Не утверждай, что команда уже выполнена.
 Верни СТРОГО один JSON-объект со всеми полями:
-{{"comment":"...","reason":"...","goal":"...","proposed_actions":[{{"type":"spawn_actor|paint_tile|set_speed|invoke_power","actor_id":"...","tile_id":"...","speed_id":"...","power_id":"...","x":10,"y":10}}]}}
+{{"comment":"...","reason":"...","goal":"...","proposed_actions":[{{"type":"invoke_power","power_id":"...","target":"enemy"}},{{"type":"give_resource","resource_id":"..."}}]}}
 Если подходящей команды нет, верни пустой массив proposed_actions. Не добавляй Markdown и текст за пределами JSON.
 """
     payload = {
@@ -406,7 +434,9 @@ def ollama_chat(agent, opponent_text, world_snapshot, own_memory, recent_history
     if not content and isinstance(result, dict):
         content = result.get("response", "")
     if not isinstance(content, str) or not content.strip():
-        raise RuntimeError(f"{agent['name']}: Ollama вернула пустой ответ.")
+        raise RuntimeError(
+            f"{agent['name']}: Ollama вернула пустой ответ (done_reason={result.get('done_reason')}, eval_count={result.get('eval_count')})."
+        )
     answer = normalize_answer(agent, content)
     answer["model"] = agent["model"]
     answer["request_fallback"] = "without_format" if used_fallback else None
@@ -453,6 +483,14 @@ def normalize_action(raw, god, round_id, snapshot):
         if speed_id not in SPEED_IDS:
             return None, f"set_speed отклонён: неизвестная скорость {speed_id or 'пусто'}"
         action["speed_id"] = speed_id
+    elif kind in ("give_resource", "give_trait"):
+        key, catalog = ("resource_id", "resourceIds") if kind == "give_resource" else ("trait_id", "traitIds")
+        value = str(raw.get(key, "")).strip()
+        if value not in snapshot.get(catalog, []):
+            return None, f"{kind} отклонён: {key} нет в каталоге игры ({value or 'пусто'})"
+        action[key] = value
+        action["actor_id"] = FACTIONS[god]
+        action["count"] = 50 if kind == "give_resource" else 0
     elif kind == "invoke_power":
         power_id = str(raw.get("power_id", target.get("power_id", ""))).strip()
         if not power_id or (power_ids and power_id not in power_ids):
@@ -472,8 +510,72 @@ def normalize_action(raw, god, round_id, snapshot):
             return None, f"{kind} отклонён: координаты вне карты ({x},{y})"
         action["x"] = x
         action["y"] = y
+    if "count" in raw:
+        action["count"] = safe_int(raw.get("count"))
     action["description"] = str(raw.get("description", raw.get("details", "")))[:300]
     return action, "команда поставлена в очередь"
+
+
+FACTIONS = {"auron": "human", "nox": "orc"}
+STRIKES = ("lightning", "meteorite", "bomb", "grenade", "tornado", "fire", "acid")
+faction_points = {"auron": deque(maxlen=4), "nox": deque(maxlen=4)}
+
+
+def enemy_points(god):
+    enemy = "nox" if god == "auron" else "auron"
+    return json.dumps(list(faction_points.get(enemy, [])))
+
+
+def enemy_deeds(god):
+    """Only what the rival has already done in the game, never its current plan."""
+    with LOCK:
+        done = [str(r.get("message", ""))[:120] for r in recent_action_results
+                if r.get("ok") and r.get("god") != god]
+    return "\n".join(done[-3:])
+
+
+def home(god, snapshot):
+    width = safe_int(snapshot.get("mapWidth"))
+    height = safe_int(snapshot.get("mapHeight"))
+    # Opposite corners, so the two peoples settle far apart.
+    part = 20 if god == "auron" else 80
+    return width * part // 100, height * part // 100
+
+
+def people_point(god, snapshot):
+    """Where this people actually lives now; its starting corner until it exists."""
+    info = snapshot.get("peoples", {}).get(FACTIONS[god], {})
+    if safe_int(info.get("count")) > 0:
+        return safe_int(info.get("x")), safe_int(info.get("y"))
+    return home(god, snapshot)
+
+
+def apply_faction(proposal, god, snapshot):
+    """Picks coordinates for the model: help lands on its people, attacks on the enemy."""
+    kind = str(proposal.get("type", ""))
+    enemy = "nox" if god == "auron" else "auron"
+    if kind == "spawn_actor" and proposal.get("actor_id") in (None, FACTIONS[god]):
+        x, y = home(god, snapshot)
+        return dict(proposal, actor_id=FACTIONS[god], count=12, x=x + random.randint(-3, 3), y=y + random.randint(-3, 3))
+    if kind not in ("spawn_actor", "invoke_power", "paint_tile"):
+        return proposal
+    power = proposal.get("power_id")
+    if kind == "invoke_power" and power in arsenal.HELP:
+        own = True
+    elif kind == "invoke_power" and power in arsenal.ATTACK + arsenal.NUKES or kind == "paint_tile":
+        own = False
+    else:
+        own = proposal.get("target") == "own"
+    x, y = people_point(god if own else enemy, snapshot)
+    x = min(max(x + random.randint(-6, 6), 0), max(safe_int(snapshot.get("mapWidth")) - 1, 0))
+    y = min(max(y + random.randint(-6, 6), 0), max(safe_int(snapshot.get("mapHeight")) - 1, 0))
+    fixed = dict(proposal, x=x, y=y)
+    if kind == "spawn_actor":
+        fixed["count"] = 3
+    return fixed
+
+
+nuke_round = {}
 
 
 def enqueue_round_actions(round_id, auron, nox, snapshot):
@@ -484,17 +586,39 @@ def enqueue_round_actions(round_id, auron, nox, snapshot):
     with LOCK:
         for god, answer in (("auron", auron), ("nox", nox)):
             proposals = answer.get("proposed_actions", [])
-            if not proposals:
-                continue
-            action, message = normalize_action(proposals[0], god, round_id, snapshot)
-            if action is None:
-                diagnostics.append({"god": god, "accepted": False, "message": message})
-                continue
-            if len(pending_actions) >= max_pending:
-                diagnostics.append({"god": god, "accepted": False, "message": "очередь команд заполнена"})
-                continue
-            pending_actions.append(action)
-            diagnostics.append({"god": god, "accepted": True, "id": action["id"], "type": action["type"], "message": message})
+            # Every round each god reinforces its own people, whatever the model answered.
+            at_war = safe_int(snapshot.get("kingdomsCount")) >= 2
+            extra = []
+            for p in proposals:
+                kind, power = p.get("type"), str(p.get("power_id", ""))
+                if kind == "spawn_actor" and p.get("actor_id") in (None, "", *FACTIONS.values()):
+                    continue  # its own people are added below; the rival's are never created
+                if kind == "invoke_power" and not arsenal.allowed_power(power, snapshot.get("actorIds", [])):
+                    continue
+                if kind == "invoke_power" and power in arsenal.NUKES:
+                    if not at_war or round_id - nuke_round.get(god, -9) < 4:
+                        continue
+                    nuke_round[god] = round_id
+                elif kind == "paint_tile" and not at_war:
+                    continue
+                elif kind == "invoke_power" and power in arsenal.ATTACK and not at_war:
+                    continue
+                if kind == "spawn_actor" and p.get("target") != "own" and not at_war:
+                    continue
+                extra.append(p)
+            for proposal in [{"type": "spawn_actor"}] + extra[:3]:
+                proposal = apply_faction(proposal, god, snapshot)
+                action, message = normalize_action(proposal, god, round_id, snapshot)
+                if action is None:
+                    diagnostics.append({"god": god, "accepted": False, "message": message})
+                    continue
+                if len(pending_actions) >= max_pending:
+                    diagnostics.append({"god": god, "accepted": False, "message": "очередь команд заполнена"})
+                    continue
+                if action["type"] == "spawn_actor":
+                    faction_points[god].append((action["x"], action["y"]))
+                pending_actions.append(action)
+                diagnostics.append({"god": god, "accepted": True, "id": action["id"], "type": action["type"], "message": message})
     return diagnostics
 
 
@@ -510,33 +634,23 @@ def run_round():
         if (time.time() - latest_heartbeat) > 15 or not snapshot_is_fresh():
             last_error = "Раунд не запущен: heartbeat или снимок устарел."
             return
+        if safe_int(snapshot.get("mapWidth")) <= 0 or safe_int(snapshot.get("mapHeight")) <= 0:
+            last_error = "Раунд не запущен: карта ещё не загружена."
+            return
         round_running = True
         history_for_round = list(shared_history[-6:])
         auron_memory = list(memories["auron"])
         nox_memory = list(memories["nox"])
-        previous_nox = (
-            nox_memory[-1].get("comment", "")
-            if nox_memory and not nox_memory[-1].get("model_error")
-            else ""
-        )
-
     try:
         agents = CONFIG["agents"]
         auron_agent = agents[0]
         nox_agent = agents[1]
         try:
-            auron = ollama_chat(auron_agent, previous_nox, snapshot, auron_memory, history_for_round)
+            auron = ollama_chat(auron_agent, enemy_deeds("auron"), snapshot, auron_memory, history_for_round)
         except Exception as exc:
             auron = failed_agent_answer(auron_agent, exc)
-        if auron.get("model_error"):
-            auron_handoff = (
-                "Модель Аурона не смогла выполнить этот ход. Не повторяй сообщение об ошибке; "
-                "самостоятельно оцени достоверный снимок мира и сформируй собственный ход."
-            )
-        else:
-            auron_handoff = auron.get("comment", "") + "\nПредложенные команды Аурона: " + json.dumps(auron.get("proposed_actions", []), ensure_ascii=False)
         try:
-            nox = ollama_chat(nox_agent, auron_handoff, snapshot, nox_memory, history_for_round)
+            nox = ollama_chat(nox_agent, enemy_deeds("nox"), snapshot, nox_memory, history_for_round)
         except Exception as exc:
             nox = failed_agent_answer(nox_agent, exc)
 
@@ -576,9 +690,9 @@ def run_round():
             if has_auron_error or has_nox_error:
                 errors = []
                 if has_auron_error:
-                    errors.append("Аурон: " + str(auron.get("model_error"))[:350])
+                    errors.append("Квен: " + str(auron.get("model_error"))[:350])
                 if has_nox_error:
-                    errors.append("Нокс: " + str(nox.get("model_error"))[:350])
+                    errors.append("Гемма: " + str(nox.get("model_error"))[:350])
                 last_error = " | ".join(errors)
             else:
                 last_error = ""
@@ -587,8 +701,8 @@ def run_round():
         with LOG_FILE.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(shared_entry, ensure_ascii=False) + "\n")
         print(f"\nРаунд {current_round} завершён. Живых существ: {snapshot.get('aliveUnits', '?')}; королевств: {snapshot.get('kingdomsCount', '?')}; городов: {snapshot.get('citiesCount', '?')}.")
-        print("Аурон:", auron.get("comment", ""))
-        print("Нокс:", nox.get("comment", ""))
+        print("Квен:", auron.get("comment", ""))
+        print("Гемма:", nox.get("comment", ""))
         print("Очередь команд:", action_diagnostics)
     except Exception as exc:
         with LOCK:
@@ -616,10 +730,10 @@ def format_panel():
     auron, nox = state.get("auron") or {}, state.get("nox") or {}
     lines = [f"Python-мост: {status}", f"Раунд: {state.get('round', 0)}", world_line,
              f"Команд в очереди: {queue_count}", "",
-             "АУРОН: " + str(auron.get("comment", "ожидает ход"))[:160],
-             "Цель: " + str(auron.get("goal", "—"))[:100], "",
-             "НОКС: " + str(nox.get("comment", "ожидает ход"))[:160],
-             "Цель: " + str(nox.get("goal", "—"))[:100]]
+             "КВЕН: " + str(auron.get("comment", "ожидает ход"))[:450],
+             "Цель: " + str(auron.get("goal", "—"))[:220], "",
+             "ГЕММА: " + str(nox.get("comment", "ожидает ход"))[:450],
+             "Цель: " + str(nox.get("goal", "—"))[:220]]
     if error:
         lines.extend(["", "Ошибка: " + error[:140]])
     lines.extend(["", "Общий мир; команды: spawn_actor / paint_tile / set_speed / invoke_power."])
@@ -642,7 +756,7 @@ def worker_loop():
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "WorldBoxAIGodsBridge/1.0.2"
+    server_version = "WorldBoxAIGodsBridge/1.1.0"
 
     def _send(self, status, body, content_type="application/json; charset=utf-8"):
         encoded = body.encode("utf-8")
@@ -653,7 +767,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
-    def _read_json(self, max_length=65536):
+    def _read_json(self, max_length=262144):
         length = int(self.headers.get("Content-Length", "0"))
         if length > max_length:
             raise ValueError("request too large")
@@ -665,14 +779,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/api/health":
-            body = {"ok": True, "service": "WorldBox AI Gods Bridge", "version": "1.0.2", "mode": "shared_world_autonomous_allowlist"}
+            body = {"ok": True, "service": "WorldBox AI Gods Bridge", "version": "1.1.0", "mode": "shared_world_autonomous_allowlist"}
             self._send(200, json.dumps(body, ensure_ascii=False))
         elif self.path == "/api/mod/panel":
             self._send(200, format_panel(), "text/plain; charset=utf-8")
         elif self.path == "/api/status":
             with LOCK:
                 data = {
-                    "version": "1.0.2",
+                    "version": "1.1.0",
                     "connected": (time.time() - latest_heartbeat) < 15,
                     "snapshot": dict(latest_snapshot),
                     "snapshot_fresh": snapshot_is_fresh(),
@@ -762,11 +876,11 @@ def main():
     if host not in ("127.0.0.1", "localhost"):
         raise SystemExit("Для безопасности мост должен слушать только localhost.")
     print("=" * 64)
-    print(" WORLDBOX AI GODS — LOCAL BRIDGE v1.0.2")
+    print(" WORLDBOX AI GODS — LOCAL BRIDGE v1.1.0")
     print("=" * 64)
     print(f"Локальный адрес: http://{host}:{port}")
     print("Режим: общий мир, раздельная память, телеметрия и ограниченные команды.")
-    print("Команды: spawn_actor / paint_tile / set_speed / invoke_power; не более одной от каждого ИИ за раунд.")
+    print("Команды: spawn_actor / paint_tile / set_speed / invoke_power; не более трёх от каждого ИИ за раунд.")
     print("Сервер принимает соединения только с этого компьютера.")
     worker = threading.Thread(target=worker_loop, daemon=True)
     worker.start()

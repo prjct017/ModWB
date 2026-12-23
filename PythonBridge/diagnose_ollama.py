@@ -47,6 +47,8 @@ for agent in CONFIG.get("agents", []):
         "stream": False,
         "options": {"temperature": 0.1, "num_predict": 100},
     }
+    if agent.get("think") is not None:
+        payload["think"] = agent["think"]
     try:
         result = post_json(BASE + "/api/chat", payload)
         message = result.get("message", {}) if isinstance(result, dict) else {}

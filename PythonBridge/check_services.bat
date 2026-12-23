@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-echo WorldBox AI Gods v1.0.2 — service health
+echo WorldBox AI Gods v1.1.0 — service health
 echo.
 curl.exe -s http://127.0.0.1:8765/api/health | py -m json.tool
 echo.

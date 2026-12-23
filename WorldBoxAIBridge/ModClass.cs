@@ -2,32 +2,28 @@ using NeoModLoader.api;
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using UnityEngine;
 
 namespace WorldBoxAIBridge
 {
     /// <summary>
-    /// WorldBox AI Gods Bridge v1.0.2.
+    /// WorldBox AI Gods Bridge v1.1.0.
     /// Reads live world data on Unity's main thread and executes a small allow-list
     /// of AI commands on the same thread. Network work stays on a background thread.
     /// </summary>
     public class ModClass : BasicMod<ModClass>
     {
         private const string BridgeBaseUrl = "http://127.0.0.1:8765";
-        private const string ModVersion = "1.0.2";
+        private const string ModVersion = "1.1.0";
         private const float SnapshotIntervalSeconds = 5f;
 
-        [Serializable]
-        private class ActionEnvelope
-        {
-            public ActionItem[] actions;
-        }
-
-        [Serializable]
         private class ActionItem
         {
             public string id;
@@ -38,8 +34,46 @@ namespace WorldBoxAIBridge
             public string speed_id;
             public string power_id;
             public string description;
+            public string resource_id;
+            public string trait_id;
+            public int count;
             public int x;
             public int y;
+        }
+
+        // JsonUtility delivered no actions in game, so the flat action object is read directly.
+        // The bridge sends at most one action per response.
+        private static string JsonText(string json, string key)
+        {
+            Match match = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+            return match.Success ? Regex.Unescape(match.Groups[1].Value) : "";
+        }
+
+        private static int JsonNumber(string json, string key)
+        {
+            Match match = Regex.Match(json, "\"" + key + "\"\\s*:\\s*(-?\\d+)");
+            int value;
+            return match.Success && Int32.TryParse(match.Groups[1].Value, out value) ? value : -1;
+        }
+
+        private static ActionItem ParseAction(string json)
+        {
+            string id = JsonText(json, "id");
+            if (id.Length == 0) return null;
+            ActionItem item = new ActionItem();
+            item.id = id;
+            item.god = JsonText(json, "god");
+            item.type = JsonText(json, "type");
+            item.actor_id = JsonText(json, "actor_id");
+            item.tile_id = JsonText(json, "tile_id");
+            item.speed_id = JsonText(json, "speed_id");
+            item.power_id = JsonText(json, "power_id");
+            item.resource_id = JsonText(json, "resource_id");
+            item.trait_id = JsonText(json, "trait_id");
+            item.count = JsonNumber(json, "count");
+            item.x = JsonNumber(json, "x");
+            item.y = JsonNumber(json, "y");
+            return item;
         }
 
         private readonly object _stateLock = new object();
@@ -59,12 +93,19 @@ namespace WorldBoxAIBridge
         private string _panelText = "Запусти PythonBridge\\start_bridge.bat";
         private string _lastError = "";
         private int _executedActions;
+        private const string BatPathKey = "WorldBoxAIBridge.BatPath";
+        private string _batPath = "";
+        private string _launchMessage = "";
+        private float _nextLaunchTime;
+        private bool _collapsed;
+        private Vector2 _scroll;
 
         protected override void OnModLoad()
         {
-            LogInfo("WorldBox AI Gods Bridge v1.0.2 загружен.");
+            LogInfo("WorldBox AI Gods Bridge v1.1.0 загружен.");
             LogInfo("Общий мир, телеметрия существ/королевств/городов, ограниченная очередь команд.");
             LogInfo("Команды исполняются только в Update на Unity main thread; список команд ограничен allow-list.");
+            _batPath = PlayerPrefs.GetString(BatPathKey, "");
             _running = true;
             _bridgeThread = new Thread(BridgeWorker);
             _bridgeThread.IsBackground = true;
@@ -152,9 +193,14 @@ namespace WorldBoxAIBridge
 
         private static int ReadInt(object target, string memberName, string methodName)
         {
-            object value = ReadMember(target, memberName);
-            if (value == null) value = InvokeZeroArg(target, methodName);
-            try { return value == null ? 0 : Convert.ToInt32(value); }
+            // Method first: members such as City.buildings or City.zones are collections,
+            // and Convert.ToInt32 on a collection throws, which used to yield 0.
+            object value = InvokeZeroArg(target, methodName);
+            if (value == null) value = ReadMember(target, memberName);
+            if (value == null) return 0;
+            ICollection collection = value as ICollection;
+            if (collection != null) return collection.Count;
+            try { return Convert.ToInt32(value); }
             catch { return 0; }
         }
 
@@ -322,10 +368,10 @@ namespace WorldBoxAIBridge
                 try { width = Convert.ToInt32(ReadStatic(mapType, "width")); } catch { }
                 try { height = Convert.ToInt32(ReadStatic(mapType, "height")); } catch { }
 
-                string actorIds = ReadAssetCatalog("actor_library", 100);
+                string actorIds = ReadAssetCatalog("actor_library", 400);
                 string tileIds = ReadAssetCatalog("tiles", 100);
-                string powerIds = ReadAssetCatalog("powers", 100);
-                string sampledAt = EscapeJson(DateTime.UtcNow.ToString("o"));
+                string powerIds = ReadAssetCatalog("powers", 400);
+                string sampledAt = EscapeJson(DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture));
                 string snapshot =
                     "{\"worldSnapshotAvailable\":true," +
                     "\"snapshotVersion\":2," +
@@ -341,6 +387,9 @@ namespace WorldBoxAIBridge
                     "\"actorIds\":" + actorIds + "," +
                     "\"tileIds\":" + tileIds + "," +
                     "\"powerIds\":" + powerIds + "," +
+                    "\"resourceIds\":" + ReadAssetCatalog("resources", 200) + "," +
+                    "\"traitIds\":" + ReadAssetCatalog("traits", 400) + "," +
+                    "\"peoples\":" + PeoplesJson(world) + "," +
                     "\"sampledAtUtc\":\"" + sampledAt + "\"," +
                     "\"note\":\"Telemetry from MapBox manager collections; lists are capped, total counts are complete.\"}";
 
@@ -369,38 +418,28 @@ namespace WorldBoxAIBridge
                 if (String.IsNullOrEmpty(json)) break;
                 try
                 {
-                    ActionEnvelope envelope = JsonUtility.FromJson<ActionEnvelope>(json);
-                    if (envelope != null && envelope.actions != null)
+                    ActionItem item = ParseAction(json);
+                    if (item == null) continue;
+                    lock (_stateLock)
                     {
-                        lock (_stateLock)
+                        string completedResult;
+                        if (_completedActionResults.TryGetValue(item.id, out completedResult))
                         {
-                            for (int i = 0; i < envelope.actions.Length; i++)
-                            {
-                                ActionItem item = envelope.actions[i];
-                                if (item == null || String.IsNullOrEmpty(item.id)) continue;
-
-                                string completedResult;
-                                if (_completedActionResults.TryGetValue(item.id, out completedResult))
-                                {
-                                    // The server may redeliver an action if its ACK was lost.
-                                    // Re-send the cached result instead of executing it twice.
-                                    if (!_outgoingResults.Contains(completedResult))
-                                        _outgoingResults.Enqueue(completedResult);
-                                    continue;
-                                }
-
-                                if (_queuedActionIds.Add(item.id))
-                                {
-                                    _actionQueue.Enqueue(item);
-                                    LogInfo("Получена команда от " + item.god + ": " + item.type + " [" + item.id + "]");
-                                }
-                            }
+                            // The server may redeliver an action if its ACK was lost.
+                            // Re-send the cached result instead of executing it twice.
+                            if (!_outgoingResults.Contains(completedResult))
+                                _outgoingResults.Enqueue(completedResult);
+                        }
+                        else if (_queuedActionIds.Add(item.id))
+                        {
+                            _actionQueue.Enqueue(item);
+                            LogInfo("Получена команда от " + item.god + ": " + item.type + " [" + item.id + "]");
                         }
                     }
                 }
                 catch (Exception ex)
                 {
-                    lock (_stateLock) { _lastError = "Не удалось разобрать очередь команд: " + ex.Message; }
+                    LogInfo("Не удалось разобрать очередь команд: " + ex.Message);
                 }
             }
         }
@@ -464,6 +503,127 @@ namespace WorldBoxAIBridge
             catch { return null; }
         }
 
+        private const int PaintRadius = 8;
+        private const int SpawnCount = 12;
+
+        private static bool IsLiquid(object tile)
+        {
+            object tileType = ReadMember(tile, "Type");
+            object liquid = ReadMember(tileType, "liquid");
+            object ocean = ReadMember(tileType, "ocean");
+            return (liquid is bool && (bool)liquid) || (ocean is bool && (bool)ocean);
+        }
+
+        // Creatures spawned in water can die at once, so look for the nearest dry tile.
+        private static object NearestLand(object world, int x, int y)
+        {
+            for (int r = 0; r <= 40; r++)
+                for (int dx = -r; dx <= r; dx++)
+                    for (int dy = -r; dy <= r; dy++)
+                    {
+                        if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != r) continue;
+                        object found = GetTileAt(world, x + dx, y + dy);
+                        if (found != null && !IsLiquid(found)) return found;
+                    }
+            return GetTileAt(world, x, y);
+        }
+
+        private static bool CallWithDefaults(object target, string name, object[] first)
+        {
+            if (target == null) return false;
+            foreach (MethodInfo method in target.GetType().GetMethods(InstanceFlags))
+            {
+                ParameterInfo[] p = method.GetParameters();
+                if (method.Name != name || p.Length < first.Length) continue;
+                object[] args = new object[p.Length];
+                bool fits = true;
+                for (int i = 0; i < p.Length && fits; i++)
+                {
+                    if (i < first.Length) { args[i] = first[i]; fits = p[i].ParameterType.IsInstanceOfType(first[i]); }
+                    else { fits = p[i].IsOptional; args[i] = p[i].DefaultValue; }
+                }
+                if (!fits) continue;
+                method.Invoke(target, args);
+                return true;
+            }
+            return false;
+        }
+
+        private static IEnumerable<object> LivingUnits(object world)
+        {
+            IEnumerable units = ReadMember(world, "units") as IEnumerable;
+            if (units == null) yield break;
+            foreach (object actor in units)
+            {
+                object alive = actor == null ? null : InvokeZeroArg(actor, "isAlive");
+                if (alive is bool && (bool)alive) yield return actor;
+            }
+        }
+
+        private static bool GiveToPeople(object world, ActionItem item, out string message)
+        {
+            bool trait = item.type == "give_trait";
+            HashSet<object> cities = new HashSet<object>();
+            int given = 0;
+            foreach (object actor in new List<object>(LivingUnits(world)))
+            {
+                if (ReadText(ReadMember(actor, "asset"), "id") != item.actor_id) continue;
+                if (trait)
+                {
+                    if (CallWithDefaults(actor, "addTrait", new object[] { item.trait_id })) given++;
+                }
+                else
+                {
+                    object city = ReadMember(actor, "city");
+                    if (city != null) cities.Add(city);
+                }
+            }
+            if (trait)
+            {
+                message = "Черту " + item.trait_id + " получили " + item.actor_id + ": " + given + ".";
+                return given > 0;
+            }
+            foreach (object city in cities)
+            {
+                if (CallWithDefaults(city, "addResourcesToRandomStockpile", new object[] { item.resource_id, item.count }) ||
+                    CallWithDefaults(city, "addResources", new object[] { item.resource_id, item.count }))
+                    given++;
+            }
+            message = cities.Count == 0 ? "У народа " + item.actor_id + " пока нет городов."
+                : given == 0 ? "Метод выдачи ресурсов в этой сборке не найден."
+                : item.resource_id + " x" + item.count + " получили города: " + given + ".";
+            return given > 0;
+        }
+
+        // Count and centre of each people, so the gods know where to help and where to strike.
+        private static string PeoplesJson(object world)
+        {
+            StringBuilder json = new StringBuilder("{");
+            foreach (string race in new string[] { "human", "orc" })
+            {
+                int count = 0;
+                long sumX = 0, sumY = 0;
+                HashSet<object> cities = new HashSet<object>();
+                foreach (object actor in LivingUnits(world))
+                {
+                    if (ReadText(ReadMember(actor, "asset"), "id") != race) continue;
+                    object tile = ReadMember(actor, "current_tile");
+                    if (tile == null) continue;
+                    count++;
+                    sumX += ReadInt(tile, "x", "getX");
+                    sumY += ReadInt(tile, "y", "getY");
+                    object city = ReadMember(actor, "city");
+                    if (city != null) cities.Add(city);
+                }
+                if (json.Length > 1) json.Append(",");
+                json.Append("\"").Append(race).Append("\":{\"count\":").Append(count)
+                    .Append(",\"cities\":").Append(cities.Count)
+                    .Append(",\"x\":").Append(count == 0 ? 0 : sumX / count)
+                    .Append(",\"y\":").Append(count == 0 ? 0 : sumY / count).Append("}");
+            }
+            return json.Append("}").ToString();
+        }
+
         private static object ResolveAsset(string libraryField, string id)
         {
             if (String.IsNullOrEmpty(id)) return null;
@@ -503,6 +663,9 @@ namespace WorldBoxAIBridge
                 return true;
             }
 
+            if (item.type == "give_resource" || item.type == "give_trait")
+                return GiveToPeople(world, item, out message);
+
             object tile = GetTileAt(world, item.x, item.y);
             if (tile == null)
             {
@@ -514,29 +677,38 @@ namespace WorldBoxAIBridge
             {
                 object power = ResolveAsset("powers", item.power_id);
                 if (power == null) { message = "power_id отсутствует в AssetManager.powers."; return false; }
-                object actionObject = ReadMember(power, "click_action");
-                if (!(actionObject is Delegate)) actionObject = ReadMember(power, "click_power_action");
-                Delegate powerAction = actionObject as Delegate;
-                if (powerAction == null) { message = "Для этого GodPower не найдена проверенная click_action/click_power_action."; return false; }
-                ParameterInfo[] powerParams = powerAction.Method.GetParameters();
-                if (powerParams.Length != 2 || !powerParams[0].ParameterType.IsInstanceOfType(tile))
+                // Brush powers first: they cover an area and many powers have nothing else.
+                string[] fields = { "click_power_brush_action", "click_brush_action", "click_action", "click_power_action" };
+                Delegate powerAction = null;
+                bool brush = false;
+                for (int i = 0; i < fields.Length && powerAction == null; i++)
                 {
-                    message = "Сигнатура GodPower click action не совпала с (WorldTile, id/GodPower).";
-                    return false;
+                    powerAction = ReadMember(power, fields[i]) as Delegate;
+                    brush = i < 2;
                 }
-                object secondArg = powerParams[1].ParameterType == typeof(string) ? (object)item.power_id : power;
-                if (secondArg == null || !powerParams[1].ParameterType.IsInstanceOfType(secondArg))
+                if (powerAction == null) { message = "У силы " + item.power_id + " нет обработчика клика (только для интерфейса)."; return false; }
+                ParameterInfo[] p2 = powerAction.Method.GetParameters();
+                object second = p2.Length == 2 && p2[1].ParameterType == typeof(string) ? (object)item.power_id : power;
+                Type config = typeof(World).Assembly.GetType("Config");
+                FieldInfo brushField = config == null ? null : config.GetField("current_brush", StaticFlags);
+                PropertyInfo brushProperty = config == null ? null : config.GetProperty("current_brush", StaticFlags);
+                object previous = ReadStatic(config, "current_brush");
+                Action<object> setBrush = value =>
                 {
-                    message = "Не удалось безопасно сопоставить аргумент GodPower.";
-                    return false;
-                }
-                object powerResult = powerAction.DynamicInvoke(new object[] { tile, secondArg });
-                if (powerResult is bool && !(bool)powerResult)
+                    if (brushField != null) brushField.SetValue(null, value);
+                    else if (brushProperty != null && brushProperty.CanWrite) brushProperty.SetValue(null, value, null);
+                };
+                try
                 {
-                    message = "Игровой обработчик GodPower отклонил действие.";
-                    return false;
+                    if (brush) setBrush("circ_5");
+                    object result = powerAction.DynamicInvoke(new object[] { tile, second });
+                    if (result is bool && !(bool)result) { message = "Игра не приняла силу " + item.power_id + "."; return false; }
                 }
-                message = "GodPower " + item.power_id + " отправлена клетке (" + item.x + "," + item.y + ").";
+                finally
+                {
+                    if (brush && previous != null) setBrush(previous);
+                }
+                message = "Сила " + item.power_id + " применена в (" + item.x + "," + item.y + ").";
                 return true;
             }
 
@@ -546,8 +718,17 @@ namespace WorldBoxAIBridge
                 if (tileAsset == null) { message = "tile_id отсутствует в AssetManager.tiles."; return false; }
                 MethodInfo setTile = tile.GetType().GetMethod("setTileType", InstanceFlags, null, new Type[] { typeof(string) }, null);
                 if (setTile == null) { message = "WorldTile.setTileType(string) не найден."; return false; }
-                setTile.Invoke(tile, new object[] { item.tile_id });
-                message = "Клетка (" + item.x + "," + item.y + ") изменена на " + item.tile_id + ".";
+                int painted = 0;
+                for (int dx = -PaintRadius; dx <= PaintRadius; dx++)
+                    for (int dy = -PaintRadius; dy <= PaintRadius; dy++)
+                    {
+                        if (dx * dx + dy * dy > PaintRadius * PaintRadius) continue;
+                        object target = GetTileAt(world, item.x + dx, item.y + dy);
+                        if (target == null) continue;
+                        setTile.Invoke(target, new object[] { item.tile_id });
+                        painted++;
+                    }
+                message = "Изменено клеток: " + painted + " вокруг (" + item.x + "," + item.y + ") на " + item.tile_id + ".";
                 return true;
             }
 
@@ -572,10 +753,17 @@ namespace WorldBoxAIBridge
                     }
                 }
                 if (spawn == null) { message = "Подтверждённая сигнатура spawnNewUnit не найдена."; return false; }
-                object[] args = new object[] { item.actor_id, tile, false, false, 6f, null, false, false };
-                object spawned = spawn.Invoke(unitsManager, args);
-                if (spawned == null) { message = "spawnNewUnit вернул null."; return false; }
-                message = "Создано существо " + item.actor_id + " в клетке (" + item.x + "," + item.y + ").";
+                object land = NearestLand(world, item.x, item.y);
+                int created = 0;
+                int wanted = item.count > 0 ? Math.Min(item.count, SpawnCount) : SpawnCount;
+                for (int i = 0; i < wanted; i++)
+                {
+                    // Only adults found villages and kingdoms, so ask the game for grown units.
+                    object[] args = new object[] { item.actor_id, land, false, false, 6f, null, false, true };
+                    if (spawn.Invoke(unitsManager, args) != null) created++;
+                }
+                if (created == 0) { message = "spawnNewUnit вернул null."; return false; }
+                message = "Создано существ " + item.actor_id + ": " + created + " около (" + item.x + "," + item.y + ").";
                 return true;
             }
 
@@ -663,14 +851,61 @@ namespace WorldBoxAIBridge
                 executed = _executedActions;
                 queued = _actionQueue.Count;
             }
-            GUI.Box(new Rect(12, 12, 450, 320), "WorldBox AI Gods Bridge v" + ModVersion);
-            GUI.Label(new Rect(24, 42, 425, 24), "Мост: " + status);
-            GUI.Label(new Rect(24, 68, 425, 195), panel);
-            GUI.Label(new Rect(24, 264, 425, 20), "Команд выполнено: " + executed + " | локальная очередь: " + queued);
-            if (!String.IsNullOrEmpty(error))
-                GUI.Label(new Rect(24, 286, 425, 18), "Ошибка связи: " + error);
-            if (GUI.Button(new Rect(24, 306, 190, 28), "Следующий раунд ИИ"))
+            float height = _collapsed ? 40f : Mathf.Max(360f, Mathf.Min(720f, Screen.height - 220f));
+            GUI.Box(new Rect(12, 12, 580, height), "WorldBox AI Gods Bridge v" + ModVersion);
+            if (GUI.Button(new Rect(504, 16, 82, 22), _collapsed ? "Открыть" : "Свернуть"))
+                _collapsed = !_collapsed;
+            if (_collapsed) return;
+
+            GUI.Label(new Rect(24, 42, 555, 22), "Мост: " + status);
+            string text = String.IsNullOrEmpty(error) ? panel : panel + "\n\nОшибка связи: " + error;
+            float textHeight = GUI.skin.label.CalcHeight(new GUIContent(text), 530f);
+            float viewHeight = height - 200f;
+            _scroll = GUI.BeginScrollView(new Rect(24, 68, 558, viewHeight), _scroll, new Rect(0, 0, 532, textHeight));
+            GUI.Label(new Rect(0, 0, 530, textHeight), text);
+            GUI.EndScrollView();
+
+            float y = 68f + viewHeight + 6f;
+            GUI.Label(new Rect(24, y, 555, 22), "Команд выполнено: " + executed + " | локальная очередь: " + queued);
+            GUI.Label(new Rect(24, y + 22, 555, 22), "Путь к start_bridge.bat (вставь Ctrl+V):");
+            string typed = GUI.TextField(new Rect(24, y + 44, 555, 24), _batPath);
+            if (typed != _batPath)
+            {
+                _batPath = typed;
+                PlayerPrefs.SetString(BatPathKey, typed);
+            }
+            if (GUI.Button(new Rect(24, y + 74, 180, 30), "Запустить мост"))
+                LaunchBridge(status);
+            if (GUI.Button(new Rect(214, y + 74, 180, 30), "Следующий раунд ИИ"))
                 Interlocked.Exchange(ref _manualRoundRequested, 1);
+            GUI.Label(new Rect(24, y + 106, 555, 22), _launchMessage);
+        }
+
+        private void LaunchBridge(string status)
+        {
+            if (status == "Подключено к Python") { _launchMessage = "Мост уже запущен."; return; }
+            if (Time.unscaledTime < _nextLaunchTime) return;
+            string path = _batPath.Trim().Trim('"');
+            try
+            {
+                if (Directory.Exists(path)) path = Path.Combine(path, "start_bridge.bat");
+                if (!File.Exists(path) || Path.GetFileName(path).ToLowerInvariant() != "start_bridge.bat")
+                {
+                    _launchMessage = "Файл start_bridge.bat по этому пути не найден.";
+                    return;
+                }
+                ProcessStartInfo info = new ProcessStartInfo(path);
+                info.WorkingDirectory = Path.GetDirectoryName(path);
+                info.UseShellExecute = true;
+                Process.Start(info);
+                _nextLaunchTime = Time.unscaledTime + 8f;
+                _launchMessage = "Мост запускается...";
+            }
+            catch (Exception ex)
+            {
+                _launchMessage = "Не удалось запустить: " + ex.Message;
+                LogInfo(_launchMessage);
+            }
         }
 
         private void OnDestroy() { StopBridge(); }

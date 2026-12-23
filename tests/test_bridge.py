@@ -229,6 +229,73 @@ class BridgeTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_prompt_gets_think_flag_preferred_actors_and_results(self):
+        seen = []
+
+        def fake_send(payload):
+            seen.append(payload)
+            return {"message": {"content": '{"comment":"ok"}'}}
+
+        ids = ["a%d" % i for i in range(60)] + ["sheep"]
+        snapshot = {"mapWidth": 64, "mapHeight": 64, "actorIds": ids}
+        results = deque([{"god": "nox", "type": "paint_tile", "ok": False, "message": "no-tile-marker"}])
+        with patch.object(bridge, "_send_ollama_request", fake_send), patch.object(bridge, "recent_action_results", results):
+            bridge.ollama_chat(bridge.CONFIG["agents"][1], "", snapshot, [], [])
+        self.assertIs(seen[0]["think"], False)
+        prompt = seen[0]["messages"][1]["content"]
+        self.assertIn("'sheep'", prompt)
+        self.assertIn("no-tile-marker", prompt)
+
+    def test_attacks_wait_for_two_kingdoms_and_hit_the_enemy(self):
+        strike = {"proposed_actions": [{"type": "invoke_power", "power_id": "lightning", "x": 1, "y": 1}]}
+        snapshot = {"actorIds": ["human", "orc"], "powerIds": ["lightning"], "mapWidth": 400, "mapHeight": 400}
+        for kingdoms, expected in ((0, 0), (2, 1)):
+            with patch.object(bridge, "pending_actions", deque()):
+                bridge.enqueue_round_actions(1, strike, {}, dict(snapshot, kingdomsCount=kingdoms))
+                strikes = [a for a in bridge.pending_actions if a["type"] == "invoke_power"]
+            self.assertEqual(len(strikes), expected)
+        self.assertGreater(strikes[0]["x"], 200)
+
+    def test_gods_are_rivals_with_own_people_and_side(self):
+        snapshot = {"actorIds": ["human", "orc"], "mapWidth": 256, "mapHeight": 256}
+        wrong = {"proposed_actions": [{"type": "spawn_actor", "actor_id": "human", "x": 10, "y": 10}]}
+        with patch.object(bridge, "pending_actions", deque()), patch.object(bridge, "recent_action_results", deque()):
+            bridge.enqueue_round_actions(1, {"proposed_actions": []}, wrong, snapshot)
+            actions = {a["god"]: a for a in bridge.pending_actions}
+        self.assertEqual(actions["auron"]["actor_id"], "human")
+        self.assertLess(actions["auron"]["x"], 128)
+        self.assertEqual(actions["nox"]["actor_id"], "orc")
+        self.assertGreater(actions["nox"]["x"], 128)
+
+    def test_each_god_always_reinforces_and_creature_powers_are_dropped(self):
+        orc_power = {"proposed_actions": [{"type": "invoke_power", "power_id": "orc", "x": 1, "y": 1}]}
+        snapshot = {"actorIds": ["human", "orc"], "powerIds": ["orc"], "mapWidth": 400, "mapHeight": 400, "kingdomsCount": 2}
+        with patch.object(bridge, "pending_actions", deque()):
+            bridge.enqueue_round_actions(1, {}, orc_power, snapshot)
+            actions = list(bridge.pending_actions)
+        self.assertEqual([(a["god"], a["type"]) for a in actions], [("auron", "spawn_actor"), ("nox", "spawn_actor")])
+        self.assertGreater(actions[1]["x"] - actions[0]["x"], 200)
+
+    def test_gifts_food_and_nukes(self):
+        snapshot = {"actorIds": ["human", "orc"], "powerIds": ["rain", "atomic_bomb"], "resourceIds": ["gold"],
+                    "traitIds": ["strong"], "mapWidth": 400, "mapHeight": 400, "kingdomsCount": 2,
+                    "peoples": {"human": {"count": 5, "x": 50, "y": 60}, "orc": {"count": 5, "x": 300, "y": 310}}}
+        answer = {"proposed_actions": [{"type": "give_resource", "resource_id": "gold"},
+                                       {"type": "invoke_power", "power_id": "rain"},
+                                       {"type": "invoke_power", "power_id": "atomic_bomb"}]}
+        with patch.object(bridge, "pending_actions", deque()), patch.object(bridge, "nuke_round", {}):
+            bridge.enqueue_round_actions(10, answer, {}, snapshot)
+            mine = [a for a in bridge.pending_actions if a["god"] == "auron"]
+        self.assertEqual([a["type"] for a in mine], ["spawn_actor", "give_resource", "invoke_power", "invoke_power"])
+        self.assertLess(mine[2]["x"], 100)
+        self.assertGreater(mine[3]["x"], 250)
+
+    def test_copied_failure_text_is_not_fed_back(self):
+        bad = {"comment": "Аурон временно не смог получить ответ от своей модели: x", "goal": "g", "model_error": ""}
+        memory, history = bridge.compact_prompt_memory([bad], [{"round": 1, "auron": bad}])
+        self.assertEqual(memory, [])
+        self.assertEqual(history[0]["auron"], {})
+
     def test_http_health_status_and_heartbeat(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), bridge.Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -238,7 +305,7 @@ class BridgeTests(unittest.TestCase):
             with urlopen(base + "/api/health", timeout=3) as response:
                 health = json.loads(response.read().decode("utf-8"))
             self.assertTrue(health["ok"])
-            self.assertEqual(health["version"], "1.0.2")
+            self.assertEqual(health["version"], "1.1.0")
             snapshot = {"worldSnapshotAvailable": True, "sampledAtUtc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "aliveUnits": 4}
             payload = json.dumps({"worldSnapshot": snapshot}).encode("utf-8")
             request = Request(base + "/api/mod/heartbeat", data=payload, headers={"Content-Type": "application/json"}, method="POST")
